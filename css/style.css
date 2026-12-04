@@ -151,10 +151,6 @@ footer p {
 #distributions svg rect:focus { outline: 3px solid #111; outline-offset: -2px; }
 .age-cell, .sex-segment { cursor: help; }
 #distributions summary { cursor: pointer; font-weight: 600; padding: 0.5rem 0; }
-#distributions table { border-collapse: collapse; min-width: 640px; width: 100%; font-size: 0.875rem; }
-#distributions caption { text-align: left; padding: 0.75rem 0; font-weight: 600; }
-#distributions th, #distributions td { text-align: left; padding: 0.6rem; border-bottom: 1px solid #d5e2e8; }
-#distributions th { background: #eef4f7; }
 #distributions tbody tr:nth-child(even) { background: #f7fafb; }
 #distribution-tooltip {
   position: fixed;
@@ -204,7 +200,8 @@ a, code { overflow-wrap: anywhere; }
 .key-figures span { display: block; font-size: 0.85rem; }
 #takeaways, #methodology { grid-column: 1 / -1; min-width: 0; }
 button { font: inherit; padding: 0.5rem 1rem; border: 1px solid #007c83; border-radius: 0.4rem; background: #edf7f7; color: #123b56; cursor: pointer; }
-button:disabled { cursor: default; opacity: 0.6; }
+button:disabled, button[aria-disabled="true"] { cursor: default; opacity: 0.6; }
+.table-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.5rem 0.25rem; }
 button, select, nav a, #q2-groups label { min-block-size: 24px; min-inline-size: 24px; }
 nav a { display: inline-flex; align-items: center; }
 .key-value, .change-value, .series-label { fill: #18324b; font-weight: 600; }

@@ -2,17 +2,43 @@
 const fs = require("node:fs"), path = require("node:path"), assert = require("node:assert/strict");
 const deps = path.join(require("node:os").tmpdir(), "dv01-chart-qa/node_modules");
 const { JSDOM } = require(path.join(deps, "jsdom"));
+const { runInContext } = require("node:vm");
 const root = path.join(__dirname, "..");
+const read = file => fs.readFileSync(path.join(root, file), "utf8");
+const installScripts = (dom, files) => {
+  for (const file of files) runInContext(read(`js/${file}.js`), dom.getInternalVMContext());
+};
+const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+
 async function run() {
-  const dom = new JSDOM(fs.readFileSync(path.join(root, "index.html"), "utf8"), { runScripts: "outside-only", url: "http://localhost/" });
-  const w = dom.window, doc = w.document, observers = [];
+  const dom = new JSDOM(read("index.html"), { runScripts: "outside-only", url: "http://localhost/" });
+  const w = dom.window, doc = w.document, observers = [], requests = [];
+  let enterViewport;
   w.ResizeObserver = class { constructor(callback) { observers.push(callback); } observe() {} };
+  w.IntersectionObserver = class {
+    constructor(callback) { enterViewport = () => callback([{ isIntersecting: true }]); }
+    observe() {}
+    disconnect() {}
+  };
   w.eval(fs.readFileSync(path.join(deps, "d3/dist/d3.min.js"), "utf8"));
-  w.d3.csv = async (file, parse) => w.d3.csvParse(fs.readFileSync(path.join(root, file), "utf8"), parse);
-  for (const file of ["js/main.js", "js/distributions.js"]) w.eval(fs.readFileSync(path.join(root, file), "utf8"));
-  await new Promise(resolve => setTimeout(resolve, 20));
+  let releaseRoadUserData;
+  const roadUserReady = new Promise(resolve => { releaseRoadUserData = resolve; });
+  w.d3.csv = async (file, parse) => {
+    requests.push(file);
+    if (file.includes("q2_")) await roadUserReady;
+    return w.d3.csvParse(read(file), parse);
+  };
+  installScripts(dom, ["chart-ui", "main", "distributions"]);
+  await settle();
   const get = selector => doc.querySelector(selector), all = selector => [...doc.querySelectorAll(selector)];
   const change = (id, value) => { get(id).value = value; get(id).dispatchEvent(new w.Event("change")); };
+  assert.equal(all("svg").length, 1, "Q1 renders while Q2 is pending");
+  assert.equal(requests.length, 2, "Only trend CSVs are requested at startup");
+  assert.equal(all("table").length, 0, "Closed tables are built on demand");
+  releaseRoadUserData();
+  enterViewport();
+  await settle();
+  assert.equal(requests.length, 4);
   assert.equal(all("svg").length, 5, get("#trend-status").textContent);
   assert.equal(all("#q1-chart circle").length, 11);
   assert.equal(all("#q2-chart .series").length, 3);
@@ -30,6 +56,20 @@ async function run() {
   assert.equal(all("#q2-chart .series").length, 3);
   assert.equal(get("#q2-measure").value, "hospitalisations");
   assert.deepEqual(all("#q2-groups input:checked").map(n => n.value), ["Car driver", "Motorcyclist", "Pedal cyclist"]);
+  for (const control of all("#q2-groups input:not(:checked)")) {
+    control.checked = true;
+    control.dispatchEvent(new w.Event("change"));
+  }
+  get("#q2-table").closest("details").open = true;
+  await settle();
+  assert.equal(all("#q2-table tbody tr").length, 100);
+  get("#q2-table button:last-child").click();
+  assert.equal(all("#q2-table tbody tr").length, 32);
+  assert.equal(get("#q2-table .table-pagination span").textContent, "Rows 101–132 of 132");
+  get("#q2-table button:first-child").click();
+  assert.equal(all("#q2-table tbody tr").length, 100);
+  get("#q2-reset").click();
+  assert.equal(all("#q2-table tbody tr").length, 33);
   assert.match(get("#q3-status").textContent, /Totals reconcile/);
   change("#q3-start", "2021");
   assert.match(get("#q3-status").textContent, /later/);
@@ -51,6 +91,11 @@ async function run() {
   const zero = source.find(r => Number(r.percentage_share) === 0);
   change("#distribution-year", zero.year);
   assert.ok(all("#q4-chart .age-cell").some(n => n.__data__.road_user === zero.road_user && n.__data__.age_group === zero.age_group && /0.0%/.test(n.getAttribute("aria-label"))));
+  get("#q4-table").closest("details").open = true;
+  await settle();
+  assert.equal(all("#q4-table tbody tr").length, 96);
+  change("#distribution-year", "2017");
+  assert.equal(get("#q4-table tbody td").textContent, "2017");
   const mark = get("#q4-chart .age-cell");
   mark.dispatchEvent(new w.Event("focus"));
   assert.equal(get("#distribution-tooltip").textContent, mark.getAttribute("aria-label"));
@@ -64,11 +109,11 @@ async function run() {
     assert.equal(all("svg").length, 5);
     assert.equal(Number(get("#q4-chart svg").getAttribute("width")), Math.max(780, width));
   }
-  console.log("PASS: five chart DOMs; measure/group controls; comparisons; shared year; age order; absent vs zero; tooltip events; resize joins");
+  console.log("PASS: early national chart; deferred demographic requests and tables; pagination; chart controls; missing vs zero; tooltip events; resize joins");
   dom.window.close();
   // Synthetic edge cases exist only in memory; source CSVs are never changed.
   for (const scenario of ["missing-and-zero", "empty", "fetch-error"]) {
-    const edge = new JSDOM(fs.readFileSync(path.join(root, "index.html"), "utf8"), { runScripts: "outside-only" });
+    const edge = new JSDOM(read("index.html"), { runScripts: "outside-only" });
     const ew = edge.window;
     ew.ResizeObserver = class { observe() {} };
     ew.eval(fs.readFileSync(path.join(deps, "d3/dist/d3.min.js"), "utf8"));
@@ -82,8 +127,8 @@ async function run() {
       }
       return rows;
     };
-    ew.eval(fs.readFileSync(path.join(root, "js/main.js"), "utf8"));
-    await new Promise(resolve => setTimeout(resolve, 20));
+    installScripts(edge, ["chart-ui", "main"]);
+    await settle();
     if (scenario === "missing-and-zero") {
       assert.match(ew.document.querySelector("#q3-status").textContent, /absent/);
       const bar = [...ew.document.querySelectorAll(".change-bar")].find(n => n.__data__.road_user === "Bus occupant");
@@ -93,5 +138,40 @@ async function run() {
     edge.window.close();
   }
   console.log("PASS: synthetic missing group-year, zero denominator, empty CSV and fetch failure");
+
+  const large = new JSDOM(read("index.html"), { runScripts: "outside-only" });
+  const lw = large.window;
+  lw.eval(fs.readFileSync(path.join(deps, "d3/dist/d3.min.js"), "utf8"));
+  const copies = 80;
+  let rowCount = 0;
+  lw.d3.csv = async (file, parse) => {
+    const source = lw.d3.csvParse(read(file), parse);
+    const history = Array.from({ length: copies }, (_, i) =>
+      source.map(row => ({ ...row, year: row.year + 11 * i }))).flat();
+    rowCount += history.length;
+    return history;
+  };
+  installScripts(large, ["chart-ui", "main", "distributions"]);
+  await settle();
+  const document = lw.document;
+  assert.equal(document.querySelectorAll("svg").length, 5);
+  assert.equal(document.querySelectorAll("#distribution-year option").length, 880);
+  assert.ok(document.querySelectorAll("#q1-chart .data-point").length < 120);
+  assert.ok(document.querySelectorAll("#q2-chart .x-axis .tick").length < 20);
+  assert.equal(document.querySelectorAll("#q4-chart .age-cell").length, 96);
+  const year = document.querySelector("#distribution-year");
+  year.value = "2890";
+  year.dispatchEvent(new lw.Event("change"));
+  assert.match(document.querySelector("#q4-title").textContent, /2890/);
+  assert.equal(document.querySelectorAll("#q4-chart .age-cell").length, 96);
+  const tableHost = document.querySelector("#q1-table");
+  tableHost.closest("details").open = true;
+  await settle();
+  assert.equal(tableHost.querySelectorAll("tbody tr").length, 100);
+  tableHost.querySelector("button:last-child").click();
+  assert.equal(tableHost.querySelector("tbody td").textContent, "2111");
+  assert.equal(rowCount, 103520);
+  large.window.close();
+  console.log(`PASS: ${rowCount.toLocaleString("en-AU")} synthetic records across 880 years; bounded SVG marks and table pages; demographic year switching`);
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

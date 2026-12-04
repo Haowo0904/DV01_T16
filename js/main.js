@@ -15,14 +15,17 @@ const roadUserColours = new Map([
   ["Heavy transport unknown position", "#666666"],
   ["Other or unknown", "#A6761D"]
 ]);
-window.roadUserColour = roadUser => roadUserColours.get(roadUser) ?? "#536678";
+const roadUserColour = roadUser => roadUserColours.get(roadUser) ?? "#536678";
 
 (() => {
-  const fmt = new Intl.NumberFormat("en-AU");
-  const number = value => fmt.format(value);
-  const pct = value => value == null ? "N/A" : `${value.toFixed(1)}%`;
-  const tooltip = document.querySelector("#trend-tooltip");
-  let national = [], annual = [], groups = [], years = [];
+  const { chartWidth, dataTable, number, observeChartWidth, percent: pct, tooltipFor } = chartUI;
+  const { hide, bind: interactive } = tooltipFor("trend-tooltip", ".data-point, .change-bar", 0, 14);
+  const nationalTable = dataTable("q1");
+  const roadUserTable = dataTable("q2");
+  const changesTable = dataTable("q3");
+  let national, nationalByYear, annualByYear, seriesByGroup, years;
+  let visibleSeries, visibleRows;
+  let groups = [];
   const defaultGroups = ["Car driver", "Motorcyclist", "Pedal cyclist"];
   let selected = new Set();
 
@@ -40,32 +43,9 @@ window.roadUserColour = roadUser => roadUserColours.get(roadUser) ?? "#536678";
     return result;
   }
 
-  function table(id, headers, rows, caption) {
-    const table = d3.select(`#${id}-table`).selectAll("table").data([null]).join("table");
-    table.selectAll("caption").data([caption]).join("caption").text(d => d);
-    table.selectAll("thead").data([null]).join("thead").selectAll("tr").data([null]).join("tr")
-      .selectAll("th").data(headers).join("th").attr("scope", "col").text(d => d);
-    table.selectAll("tbody").data([null]).join("tbody").selectAll("tr").data(rows).join("tr")
-      .selectAll("td").data(d => d).join("td").text(d => d);
-  }
-
-  function hide() { tooltip.hidden = true; }
-  function interactive(marks, describe) {
-    function show(event, d) {
-      tooltip.textContent = describe(d);
-      tooltip.hidden = false;
-      const box = event.currentTarget.getBoundingClientRect();
-      tooltip.style.left = `${Math.max(8, Math.min(event.clientX || box.left, innerWidth - tooltip.offsetWidth - 8))}px`;
-      tooltip.style.top = `${Math.max(8, Math.min((event.clientY || box.top) + 14, innerHeight - tooltip.offsetHeight - 8))}px`;
-    }
-    marks.attr("tabindex", 0).attr("role", "img").attr("aria-label", describe)
-      .on("pointerenter.trends", show).on("focus.trends", show).on("click.trends", show)
-      .on("pointerleave.trends", hide).on("blur.trends", hide);
-  }
-
   function frame(id, description, height = 390) {
     const host = document.querySelector(`#${id}-chart`);
-    const width = Math.max(780, host.clientWidth);
+    const width = chartWidth(host);
     const svg = d3.select(host).selectAll("svg").data([null]).join("svg")
       .attr("width", width).attr("height", height).attr("role", "group").attr("aria-labelledby", `${id}-desc`);
     svg.selectAll("desc").data([description]).join("desc").attr("id", `${id}-desc`).text(d => d);
@@ -74,10 +54,15 @@ window.roadUserColour = roadUser => roadUserColours.get(roadUser) ?? "#536678";
 
   function lineChart(id, rows, measure, series, description) {
     const { svg, width, height } = frame(id, description);
-    const x = d3.scaleLinear().domain(d3.extent(years)).range([85, width - (id === "q2" ? 225 : 24)]);
+    const chartYears = id === "q1" ? [...nationalByYear.keys()] : years;
+    const lastYear = chartYears.at(-1);
+    const x = d3.scaleLinear().domain([chartYears[0], lastYear]).range([85, width - (id === "q2" ? 225 : 24)]);
     const y = d3.scaleLinear().domain([0, d3.max(rows, d => d[measure]) || 1]).nice().range([height - 48, 64]);
+    const tickCount = Math.min(chartYears.length, Math.floor((x.range()[1] - 85) / 40) + 1);
+    const ticks = tickCount === 1 ? chartYears : d3.range(tickCount)
+      .map(i => chartYears[Math.round(i * (chartYears.length - 1) / (tickCount - 1))]);
     svg.selectAll("g.x-axis").data([null]).join("g").attr("class", "x-axis")
-      .attr("transform", `translate(0,${height - 48})`).call(d3.axisBottom(x).tickValues(years).tickFormat(d3.format("d")));
+      .attr("transform", `translate(0,${height - 48})`).call(d3.axisBottom(x).tickValues(ticks).tickFormat(d3.format("d")));
     svg.selectAll("g.y-axis").data([null]).join("g").attr("class", "y-axis")
       .attr("transform", "translate(85,0)").call(d3.axisLeft(y).ticks(6).tickFormat(measure === "percentage_share" ? d => `${d}%` : d3.format(",")));
     svg.selectAll("text.axis-label").data([null]).join("text").attr("class", "axis-label")
@@ -85,15 +70,24 @@ window.roadUserColour = roadUser => roadUserColours.get(roadUser) ?? "#536678";
     const line = d3.line().defined(d => d != null).x(d => x(d.year)).y(d => y(d[measure]));
     svg.selectAll("path.series").data(series, d => d.name).join("path").attr("class", "series")
       .attr("fill", "none").attr("stroke-width", 2).attr("stroke", d => d.colour)
-      .attr("d", d => line(years.map(year => d.rows.find(row => row.year === year))));
-    const points = svg.selectAll("circle.data-point").data(rows, d => `${d.road_user || "national"}-${d.year}`).join("circle")
+      .attr("d", d => line(d.path));
+    // Draw the full trend while limiting overlapping interactive points on dense series.
+    // Every record remains available in the paginated table.
+    const lastPointByGroup = new Map();
+    const pointRows = rows.filter(d => {
+      const position = x(d.year);
+      const previous = lastPointByGroup.get(d.road_user) ?? -Infinity;
+      if (position - previous < 6 && d.year !== lastYear) return false;
+      lastPointByGroup.set(d.road_user, position);
+      return true;
+    });
+    const points = svg.selectAll("circle.data-point").data(pointRows, d => `${d.road_user || "national"}-${d.year}`).join("circle")
       .attr("class", "data-point").attr("cx", d => x(d.year)).attr("cy", d => y(d[measure]))
-      .attr("r", 5).attr("fill", d => d.road_user ? window.roadUserColour(d.road_user) : "#007c83")
+      .attr("r", 5).attr("fill", d => d.road_user ? roadUserColour(d.road_user) : "#007c83")
       .attr("stroke", "white");
     interactive(points, d => `${d.year}${d.road_user ? ` · ${d.road_user}` : ""}: ${measure === "percentage_share" ? pct(d[measure]) + " of national cases" : number(d[measure]) + " hospitalisations"}`);
     if (id === "q2") {
-      const labels = series.filter(d => d.rows.some(row => row.year === years.at(-1)))
-        .map(d => ({ ...d, last: d.rows.find(row => row.year === years.at(-1)) }))
+      const labels = series.filter(d => d.last)
         .sort((a, b) => y(a.last[measure]) - y(b.last[measure]));
       labels.forEach((d, i) => { d.labelY = Math.max(y(d.last[measure]), i ? labels[i - 1].labelY + 20 : 64); });
       if (labels.length && labels.at(-1).labelY > height - 50) {
@@ -101,7 +95,7 @@ window.roadUserColour = roadUser => roadUserColours.get(roadUser) ?? "#536678";
         for (let i = labels.length - 2; i >= 0; i--) labels[i].labelY = Math.min(labels[i].labelY, labels[i + 1].labelY - 20);
       }
       svg.selectAll("line.label-leader").data(labels, d => d.name).join("line").attr("class", "label-leader")
-        .attr("x1", x(years.at(-1)) + 6).attr("x2", width - 210).attr("y1", d => y(d.last[measure])).attr("y2", d => d.labelY).attr("stroke", d => d.colour);
+        .attr("x1", x(lastYear) + 6).attr("x2", width - 210).attr("y1", d => y(d.last[measure])).attr("y2", d => d.labelY).attr("stroke", d => d.colour);
       svg.selectAll("text.series-label").data(labels, d => d.name).join("text").attr("class", "series-label")
         .attr("x", width - 205).attr("y", d => d.labelY).attr("dominant-baseline", "middle").text(d => d.name);
     }
@@ -109,7 +103,7 @@ window.roadUserColour = roadUser => roadUserColours.get(roadUser) ?? "#536678";
   }
 
   function updateNationalChart() {
-    const { svg, x, y, height } = lineChart("q1", national, "hospitalisations", [{ name: "National", colour: "#007c83", rows: national }],
+    const { svg, x, y, height } = lineChart("q1", national, "hospitalisations", [{ name: "National", colour: "#007c83", path: national }],
       "National hospitalised injury cases by year. The vertical axis starts at zero. Reporting changes are marked for Victoria in 2012 and NSW from June 2017. Focus a point or open the data table for values.");
     const peak = d3.greatest(national, d => d.hospitalisations);
     const keyPoints = [...new Map([national[0], peak, national.at(-1)].map(d => [d.year, d])).values()];
@@ -123,20 +117,25 @@ window.roadUserColour = roadUser => roadUserColours.get(roadUser) ?? "#536678";
       .attr("stroke", "#607989").attr("stroke-dasharray", "4 4").attr("pointer-events", "none");
     svg.selectAll("text.reporting").data(annotations).join("text").attr("class", "reporting")
       .attr("x", d => x(d.year)).attr("y", 46).text(d => d.label);
-    table("q1", ["Year", "Hospitalisations"], national.map(d => [d.year, number(d.hospitalisations)]), "National hospitalised cases");
+  }
+
+  function updateRoadUserSelection() {
+    visibleSeries = groups.filter(name => selected.has(name)).map(name => seriesByGroup.get(name));
+    visibleRows = visibleSeries.flatMap(series => series.rows).sort((a, b) => a.year - b.year || a.sourceOrder - b.sourceOrder);
+    roadUserTable(["Year", "Road user", "Hospitalisations", "National share"], visibleRows, "Selected road user groups; shares retain the national denominator",
+      d => [d.year, d.road_user, number(d.hospitalisations), pct(d.percentage_share)]);
+    updateRoadUserChart();
   }
 
   function updateRoadUserChart() {
     hide();
     const measure = document.querySelector("#q2-measure").value;
-    const rows = annual.filter(d => selected.has(d.road_user));
     document.querySelector("#q2-status").textContent = selected.size ? `${selected.size} road user groups selected. Focus or tap points for details.` : "No groups selected. Select a road user group to display its trend.";
-    lineChart("q2", rows, measure, groups.filter(name => selected.has(name)).map(name => ({ name, colour: window.roadUserColour(name), rows: rows.filter(d => d.road_user === name) })),
+    lineChart("q2", visibleRows, measure, visibleSeries,
       `Road user trends: ${measure === "percentage_share" ? "share of national cases" : "hospitalisation cases"}. Missing annual records break the lines. Colours match the labelled group controls. Focus points or use the data table.`);
-    table("q2", ["Year", "Road user", "Hospitalisations", "National share"], rows.map(d => [d.year, d.road_user, number(d.hospitalisations), pct(d.percentage_share)]), "Selected road user groups; shares retain the national denominator");
   }
 
-  function updateChangesChart() {
+  function updateChangesChart(updateTable = true) {
     hide();
     const start = Number(document.querySelector("#q3-start").value), end = Number(document.querySelector("#q3-end").value);
     const status = document.querySelector("#q3-status");
@@ -144,12 +143,12 @@ window.roadUserColour = roadUser => roadUserColours.get(roadUser) ?? "#536678";
       status.textContent = "Choose an end year later than the start year.";
       document.querySelector("#q3-insight").textContent = "A valid comparison needs an end year later than the start year.";
       d3.select("#q3-chart").selectAll("svg").remove();
-      table("q3", ["Road user", "Change"], [], "Invalid year comparison");
+      if (updateTable) changesTable(["Road user", "Change"], [], "Invalid year comparison");
       return;
     }
     const changes = groups.map(road_user => {
-      const first = annual.find(d => d.year === start && d.road_user === road_user);
-      const last = annual.find(d => d.year === end && d.road_user === road_user);
+      const first = annualByYear.get(start)?.get(road_user);
+      const last = annualByYear.get(end)?.get(road_user);
       const change = first && last ? last.hospitalisations - first.hospitalisations : null;
       return { road_user, first, last, change, percentage: change == null || first.hospitalisations === 0 ? null : change / first.hospitalisations * 100 };
     }).sort((a, b) => (b.change ?? -Infinity) - (a.change ?? -Infinity) || d3.ascending(a.road_user, b.road_user));
@@ -159,7 +158,7 @@ window.roadUserColour = roadUser => roadUserColours.get(roadUser) ?? "#536678";
       : `${start}–${end}: no road user group with complete records increased. Missing records cannot be compared.`;
     const complete = changes.every(d => d.change != null);
     const total = d3.sum(changes, d => d.change);
-    const firstNational = national.find(d => d.year === start), lastNational = national.find(d => d.year === end);
+    const firstNational = nationalByYear.get(start), lastNational = nationalByYear.get(end);
     const nationalChange = firstNational && lastNational ? lastNational.hospitalisations - firstNational.hospitalisations : null;
     status.textContent = !complete ? "Some group-year records are absent. Their changes are unavailable and reconciliation is incomplete." : `Group changes sum to ${number(total)} cases. ${nationalChange == null ? "National comparison unavailable." : `National change: ${number(nationalChange)} cases. ${total === nationalChange ? "Totals reconcile." : "Warning: totals do not reconcile."}`}`;
     const { svg, width, height } = frame("q3", `Changes from ${start} to ${end}. Bars extend left for decreases and right for increases. All road users are retained. Missing records are labelled, not treated as zero.`, groups.length * 42 + 80);
@@ -179,57 +178,83 @@ window.roadUserColour = roadUser => roadUserColours.get(roadUser) ?? "#536678";
       .attr("dominant-baseline", "middle").text(d => d3.format("+,")(d.change));
     interactive(bars, d => `${d.road_user} · ${start}: ${number(d.first.hospitalisations)} cases · ${end}: ${number(d.last.hospitalisations)} cases · Change: ${number(d.change)} cases (${pct(d.percentage)})`);
     svg.selectAll("text.missing").data(changes.filter(d => d.change == null)).join("text").attr("class", "missing").attr("x", x(0) + 8).attr("y", d => y(d.road_user) + y.bandwidth() / 2).text("Missing record");
-    table("q3", ["Road user", `${start} cases`, `${end} cases`, "Absolute change", "Percentage change"], changes.map(d => [d.road_user, d.first ? number(d.first.hospitalisations) : "No record", d.last ? number(d.last.hospitalisations) : "No record", d.change == null ? "N/A" : number(d.change), pct(d.percentage)]), `${start}–${end}; percentage change is N/A when start cases are zero or a record is absent`);
+    if (updateTable) changesTable(
+      ["Road user", `${start} cases`, `${end} cases`, "Absolute change", "Percentage change"], changes,
+      `${start}–${end}; percentage change is N/A when start cases are zero or a record is absent`,
+      d => [d.road_user, d.first ? number(d.first.hospitalisations) : "No record", d.last ? number(d.last.hospitalisations) : "No record",
+        d.change == null ? "N/A" : number(d.change), pct(d.percentage)]
+    );
   }
 
   async function init() {
     const status = document.querySelector("#trend-status");
     try {
       if (!window.d3) throw new Error("D3 unavailable; check your internet connection");
-      [national, annual] = await Promise.all([d3.csv("data/q1_national_trend.csv", parse), d3.csv("data/q2_road_user_trends.csv", parse)]);
-      if (!national.length || !annual.length) throw new Error("National or road user CSV contains no records");
-      for (const rows of [national, annual]) {
-        const keys = rows.map(d => JSON.stringify([d.year, d.road_user]));
-        if (new Set(keys).size !== keys.length) throw new Error("Duplicate annual records");
-        rows.sort((a, b) => a.year - b.year);
-      }
-      groups = [...new Set(annual.map(d => d.road_user))].sort(d3.ascending);
-      years = [...new Set([...national, ...annual].map(d => d.year))].sort(d3.ascending);
-      selected = new Set(defaultGroups.filter(group => groups.includes(group)));
+      // The first chart can render as soon as its small CSV is ready.
+      const nationalReady = d3.csv("data/q1_national_trend.csv", parse).then(rows => {
+        if (!rows.length) throw new Error("National CSV contains no records");
+        national = rows.sort((a, b) => a.year - b.year);
+        nationalByYear = d3.index(national, d => d.year);
+        nationalTable(["Year", "Hospitalisations"], national, "National hospitalised cases",
+          d => [d.year, number(d.hospitalisations)]);
+        updateNationalChart();
+        observeChartWidth(document.querySelector("#q1-chart"), updateNationalChart);
+      });
+      const [, annual] = await Promise.all([nationalReady, d3.csv("data/q2_road_user_trends.csv", parse)]);
+      if (!annual.length) throw new Error("Road user CSV contains no records");
+      annualByYear = d3.index(annual, d => d.year, d => d.road_user);
+      const byGroup = d3.group(annual, d => d.road_user);
+      groups = [...byGroup.keys()].sort(d3.ascending);
+      const comparisonYears = [...annualByYear.keys()].sort(d3.ascending);
+      years = [...new Set([...nationalByYear.keys(), ...comparisonYears])].sort(d3.ascending);
+      const yearPositions = new Map(years.map((year, i) => [year, i]));
+      annual.forEach((row, i) => { row.sourceOrder = i; });
+      seriesByGroup = new Map(groups.map(name => {
+        const rows = byGroup.get(name).sort((a, b) => a.year - b.year);
+        const path = [];
+        // A single gap marker breaks the line across any run of missing years.
+        for (const [i, row] of rows.entries()) {
+          if (i && yearPositions.get(row.year) - yearPositions.get(rows[i - 1].year) > 1) path.push(null);
+          path.push(row);
+        }
+        const last = annualByYear.get(years.at(-1))?.get(name);
+        return [name, { name, colour: roadUserColour(name), rows, path, last }];
+      }));
+      const defaults = defaultGroups.filter(group => seriesByGroup.has(group));
+      selected = new Set(defaults);
       const labels = d3.select("#q2-groups").selectAll("label").data(groups).join("label");
       labels.attr("for", (d, i) => `road-user-${i}`);
-      labels.append("input").attr("type", "checkbox").property("checked", d => selected.has(d)).attr("id", (d, i) => `road-user-${i}`).attr("value", d => d).on("change", (event, d) => { if (event.target.checked) selected.add(d); else selected.delete(d); updateRoadUserChart(); });
-      labels.append("i").style("background", window.roadUserColour).attr("aria-hidden", "true");
+      labels.append("input").attr("type", "checkbox").property("checked", d => selected.has(d))
+        .attr("id", (d, i) => `road-user-${i}`).attr("value", d => d).on("change", (event, d) => {
+          if (event.target.checked) selected.add(d);
+          else selected.delete(d);
+          updateRoadUserSelection();
+        });
+      labels.append("i").style("background", roadUserColour).attr("aria-hidden", "true");
       labels.append("span").text(d => d);
       const reset = document.querySelector("#q2-reset");
       reset.disabled = false;
       reset.addEventListener("click", () => {
-        selected = new Set(defaultGroups.filter(group => groups.includes(group)));
+        selected = new Set(defaults);
         labels.select("input").property("checked", d => selected.has(d));
         document.querySelector("#q2-measure").value = "hospitalisations";
-        updateRoadUserChart();
+        updateRoadUserSelection();
       });
-      const comparisonYears = [...new Set(annual.map(d => d.year))].sort(d3.ascending);
       for (const [id, preferred, fallback] of [["q3-start", 2011, comparisonYears[0]], ["q3-end", 2021, comparisonYears.at(-1)]]) {
         const select = document.getElementById(id);
         d3.select(select).selectAll("option").data(comparisonYears).join("option").attr("value", d => d).text(d => d);
         select.value = comparisonYears.includes(preferred) ? preferred : fallback;
         select.disabled = false;
-        select.addEventListener("change", updateChangesChart);
+        select.addEventListener("change", () => updateChangesChart());
       }
       const measure = document.querySelector("#q2-measure");
       measure.disabled = false;
       measure.addEventListener("change", updateRoadUserChart);
-      document.addEventListener("keydown", event => { if (event.key === "Escape") hide(); });
-      document.addEventListener("pointerdown", event => { if (!event.target.closest(".data-point, .change-bar")) hide(); });
-      window.addEventListener("scroll", hide, true);
-      updateNationalChart(); updateRoadUserChart(); updateChangesChart();
+      updateRoadUserSelection();
+      updateChangesChart();
       status.textContent = "National and road user data loaded. Hover, focus with Tab, or tap marks for details. Press Escape to dismiss. Scroll charts horizontally on narrow screens.";
-      let width = document.querySelector("#overview").clientWidth;
-      new ResizeObserver(() => {
-        const next = document.querySelector("#overview").clientWidth;
-        if (next !== width) { width = next; updateNationalChart(); updateRoadUserChart(); updateChangesChart(); }
-      }).observe(document.querySelector("#overview"));
+      observeChartWidth(document.querySelector("#q2-chart"), updateRoadUserChart);
+      observeChartWidth(document.querySelector("#q3-chart"), () => updateChangesChart(false));
     } catch (error) {
       status.textContent = `Unable to load trends: ${error.message}. Serve this folder over HTTP and check the CSV files, then reload.`;
       status.setAttribute("role", "alert");

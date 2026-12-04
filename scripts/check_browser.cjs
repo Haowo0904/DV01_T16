@@ -11,6 +11,10 @@ async function run() {
     for (const width of [1280, 390, 320]) {
       await page.setViewportSize({ width, height: 900 });
       await page.goto('http://localhost:8000');
+      await page.locator('#q1-chart .data-point').first().waitFor();
+      assert.equal(await page.locator('#q4-chart svg').count(), 0);
+      assert.equal(await page.locator('table').count(), 0);
+      await page.locator('nav a[href="#distributions"]').click();
       await page.locator('#q5-chart .sex-segment').first().waitFor();
       assert.equal(await page.locator('svg').count(), 5);
       assert.equal(await page.locator('#q2-chart .series').count(), 3);
@@ -20,11 +24,15 @@ async function run() {
       await page.selectOption('#q2-measure', 'percentage_share');
       await page.getByRole('button', { name: 'Reset comparison' }).click();
       assert.equal(await page.locator('#q2-measure').inputValue(), 'hospitalisations');
+      await page.getByText('View national trend data table', { exact: true }).click();
+      await page.locator('#q1-table tbody tr').first().waitFor();
+      assert.equal(await page.locator('#q1-table tbody tr').count(), 11);
+      await page.getByText('View national trend data table', { exact: true }).click();
       await page.evaluate(() => window.scrollTo(0, 0));
       await page.screenshot({ path: path.join(require('node:os').tmpdir(), `dv01-story-${width}.png`), fullPage: true });
     }
     assert.deepEqual(errors, []);
-    console.log('PASS: Edge desktop/390px/320px; five charts; no page overflow; shared year and reset; no runtime errors. Screenshots: temporary directory/dv01-story-{width}.png');
+    console.log('PASS: Edge desktop/390px/320px; deferred charts and tables; five charts; no page overflow; shared year and reset; no runtime errors. Screenshots: temporary directory/dv01-story-{width}.png');
   } finally { await browser.close(); }
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });
